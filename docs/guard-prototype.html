@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Knockin guard prototype</title>
+<meta name="claude:search" content="A clickable phone prototype of a society gate guard app. Tap the mic to add a visitor by voice, take a demo photo, check the OTP and mark the visitor in. Light blue and navy screens with a side menu and shield badges.">
+<style>
+:root{--navy:#0B1F3A;--ice:#DCEEFF;--sky:#38BDF8;--peri:#93C5FD;--gold:#FFD700;--bg:#fff;--ink:#0B1F3A;--soft:#DCEEFF;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0B1F3A;--ink:#eef6ff;--soft:#17345c;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0B1F3A;--ink:#eef6ff;--soft:#17345c;color-scheme:dark}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+#app{max-width:420px;height:100%;margin:auto;display:flex;flex-direction:column;position:relative;overflow:hidden}
+header{background:#0B1F3A;color:#fff;display:flex;align-items:center;gap:10px;padding:12px}
+header b{flex:1}
+button,select,input{font:inherit;border-radius:12px;border:2px solid var(--peri);background:var(--bg);color:var(--ink);padding:10px 14px;min-width:0}
+button{cursor:pointer;font-weight:600}
+header button{background:transparent;color:#fff;padding:5px 11px}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.on{background:#38BDF8;border-color:#38BDF8;color:#0B1F3A}
+main{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+#mic{width:170px;height:170px;border-radius:50%;align-self:center;background:#0B1F3A;color:#fff;border:8px solid #fff;box-shadow:0 0 0 2px var(--peri),0 8px 18px rgba(11,31,58,.3);flex:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;font-size:14px;line-height:1.2;white-space:nowrap;letter-spacing:.2px;padding:0}
+.box{background:var(--soft);border-radius:14px;padding:12px;min-height:80px;flex:1}
+.ok{width:72px;height:72px;border-radius:50%;background:#15803d;border:0;color:#fff;align-self:center;flex:none}
+.red{background:#c62828;border-color:#c62828;color:#fff}
+#info{position:absolute;top:56px;left:40px;right:40px;background:var(--bg);border:2px solid var(--peri);border-radius:14px;padding:12px;z-index:3}
+#side{position:absolute;inset:0 22% 0 0;background:var(--bg);border-right:2px solid var(--peri);z-index:4;padding:14px;display:flex;flex-direction:column;gap:8px;transform:translateX(-105%);transition:transform .2s}
+#side.open{transform:none}#side button{border:0;text-align:left}
+#side button.red{text-align:center}
+.cam{height:260px;background:#000;color:#fff;border-radius:16px;display:grid;place-items:center;font-size:48px}
+.shield{width:90px;align-self:center;flex:none}
+.visit{border:2px solid var(--peri);border-radius:14px;padding:12px}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="app">
+<header><button id="menu" aria-label="Menu"><svg width="22" height="20" viewBox="0 0 22 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="2" width="18" height="16" rx="4"/><path d="M7 6.5v7"/></svg></button><b>Sanjeev Pathak <button id="dots" aria-label="Shift details">•••</button></b><button id="lang">EN | Hindi</button></header>
+<div id="info" hidden></div>
+<nav id="side" aria-label="Side menu"></nav>
+<main id="main"></main>
+</div>
+<script>
+const $=s=>document.querySelector(s),m=$('#main');
+let hi=false,v={},heard=0,screen='home';
+const saved=[{name:'Sunita Devi',phone:'9876500001',job:'Maid',flat:'B-204'}],visits=[];
+const t=(e,h)=>hi?h:e;
+const MIC=()=>`<svg width="48" height="60" viewBox="0 0 24 30" aria-hidden="true"><rect x="7" y="1" width="10" height="18" rx="5" fill="#93C5FD"/><path d="M3 13a9 9 0 0 0 18 0M12 22v6M7 28h10" fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round"/></svg><span>${t('Tap mic & speak','Mic dabakar boliye')}</span>`;
+function say(x){try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(x);u.lang='en-IN';speechSynthesis.speak(u)}catch(e){}}
+function shield(c){return `<svg class="shield" viewBox="0 0 24 28" role="img" aria-label="${c=='g'?'Verified':'Resident approved'}"><path fill="${c=='g'?'#16a34a':'#FFD700'}" d="M12 0 24 4v9c0 8-5 13-12 15C5 26 0 21 0 13V4z"/><g fill="${c=='g'?'#effff4':'#0B1F3A'}"><circle cx="12" cy="11" r="3.5"/><path d="M7.500 7.500h9L15 5H9zM6 21c0-8 12-8 12 0z"/></g></svg>`}
+const tabs=a=>`<div class="row"><button class="${a?'':'on'}" onclick="home()">${t('New Visitor','Naya Visitor')}</button><button class="${a?'on':''}" onclick="savedList()">${t('Saved Visitors','Saved Visitor')}</button></div>`;
+function show(n,html){screen=n;m.innerHTML=html;$('#side').classList.remove('open');$('#info').hidden=true}
+function home(){v={};heard=0;show('home',tabs(0)+`<button id="mic" onclick="listen()" aria-label="Speak">${MIC()}</button><div class="row"><div class="box" id="tx" aria-live="polite" aria-label="Transcript"></div><button class="ok" onclick="check()">OK</button></div>`)}
+function listen(){heard++;if(heard==1){v={name:'Ramesh Kumar',phone:'9812345678'};$('#tx').textContent='Ramesh Kumar, 9812345678'}else{v.job='Delivery';v.flat='B-204';$('#tx').textContent='Ramesh Kumar, 9812345678, Delivery, flat B-204'}setTimeout(()=>screen=='home'&&check(),1200)}
+function check(){const miss=[!v.name&&'Visitor Name',!v.phone&&'Phone Number',!v.job&&'Occupation / Purpose',v.flat===undefined&&t('Flat or General','Flat ya General')].filter(Boolean);if(miss.length){const x=t('Please tell ','Kripya bataiye: ')+miss.join(', ');$('#tx').textContent=x;say(x)}else{const i=saved.findIndex(s=>s.name==v.name);i<0?camera():match(i)}}
+function camera(){show('cam',`<h3>${t('Visitor Live Photo','Visitor ki Live Photo')}</h3><div class="cam">👤</div><button class="on" onclick="otp()">📷 ${t('Click Photo','Photo Lijiye')}</button>`)}
+function savedList(){show('saved',tabs(1)+saved.map((s,i)=>`<button onclick="match(${i})">👤 ${s.name}, ${s.job}</button>`).join('')+`<p>${t('Or say the name','Ya naam boliye')}</p><button onclick="match(0)">🎤 “Sunita Devi”</button>`)}
+function match(i){v={...saved[i]};show('match',`<div class="cam">👩</div><h3>${v.name}</h3><div>${v.job}, ${v.phone}</div><div class="row"><button class="on" onclick="otp()">${t('Yes, same person','Haan, yahi hain')}</button><button onclick="home()">${t('No','Nahi')}</button></div>`)}
+function otp(){const x=t('Please tell the OTP','OTP bataiye');show('otp',`<button id="mic" onclick="review(true)" aria-label="Speak OTP">${MIC()}</button><h3 style="text-align:center">${x}</h3><p style="text-align:center">${t('Demo: tap the mic to enter 4821','Demo: mic dabane par 4821 aayega')}</p><button onclick="review(false)">${t('Let in without OTP (unverified)','Bina OTP andar bhejein (unverified)')}</button>`);say(x)}
+function review(ok){v.otp=ok;const jobs=['Delivery','Maid','Electrician','Plumber','Guest','Other'];show('review',`<div>${v.name}, ${v.phone}<br>OTP: ${ok?'4821 ✓':t('Unverified','Verify nahi hua')}</div><label>${t('Occupation / Purpose','Kaam / Purpose')}<div class="row"><select onchange="v.job=this.value=='Other'?'':this.value;$('#job').value=v.job">${jobs.map(j=>`<option ${j==v.job?'selected':''}>${j}</option>`).join('')}</select><input id="job" value="${v.job}" oninput="v.job=this.value"></div></label><div class="row"><button id="f" class="on" onclick="dest(1)">${t('Specific Flat(s)','Khaas Flat')}</button><button id="g" onclick="dest(0)">General</button></div><input id="flat" placeholder="Flat, e.g. B-204" value="${v.flat||''}"><button onclick="say(v.name+', '+v.job+', '+(v.flat||'General'))">${t('Review & Read Aloud','Jaanch kar Sunein')}</button><button onclick="home()">${t('Clear & Re-enter','Mitaayein aur Dobara Bharein')}</button><button class="on" onclick="send()">${t('Send for Approval','Approval ke liye Bhejein')}</button>`);dest(v.flat?1:0)}
+function dest(f){$('#f').className=f?'on':'';$('#g').className=f?'':'on';$('#flat').hidden=!f;v.flat=f?$('#flat').value:''}
+function send(){if(!v.job){$('#job').focus();return}if(!$('#flat').hidden)v.flat=$('#flat').value;v.state='Waiting';v.in=false;visits.unshift(v);if(!saved.some(s=>s.name==v.name))saved.push({name:v.name,phone:v.phone,job:v.job,flat:v.flat});live()}
+function live(){show('live',`<h3>${t('Live Gate Visits','Gate ki Live Visits')}</h3>`+(visits.length?visits.map((x,i)=>`<div class="visit"><b>${x.name}</b><div>${x.job}, ${x.flat||'General'}</div>${x.state=='Waiting'?`<button onclick="act(${i},'ok')">Demo: ${t('Resident Approves','Resident Approve kare')}</button>`:`${x.in&&x.otp?shield('g'):shield('y')}${x.in?`<div>${x.otp?t('Inside, verified','Andar, verified'):t('Inside, unverified','Andar, unverified')}</div>`:`<button class="on" onclick="act(${i},'in')">Mark In</button>`}`}</div>`).join(''):`<p>${t('No visits yet. Add a new visitor.','Abhi koi visit nahi. Naya visitor jodein.')}</p>`)+`<button onclick="home()">${t('New Visitor','Naya Visitor')}</button>`)}
+function act(i,a){if(a=='ok')visits[i].state='Approved';else visits[i].in=true;live()}
+function note(x){show('note',`<h3>${x}</h3><p>${t('This screen is not built in the prototype yet.','Yeh screen prototype mein abhi nahi bani.')}</p><button onclick="home()">${t('Back','Wapas')}</button>`)}
+function side(){$('#side').innerHTML=`<div style="display:flex;align-items:center;gap:6px"><button onclick="$('#side').classList.remove('open')" aria-label="Close menu"><svg width="22" height="20" viewBox="0 0 22 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="2" width="18" height="16" rx="4"/><path d="M7 6.5v7"/></svg></button><b style="font-size:20px">Knockin</b><span aria-label="Knockin symbol goes here" style="width:28px;height:28px;border:2px dashed #38BDF8;border-radius:8px"></span></div><button onclick="home()">${t('Home','Home')}</button><button onclick="live()">${t('Live Gate Visits','Gate ki Live Visits')}</button><button onclick="note('Set or Change My Shift')">${t('Set or Change My Shift','Meri Shift Set ya Badlein')}</button><button onclick="note('Cover / Swap Shift')">Cover / Swap Shift</button><button class="red" onclick="note('Signed Out')">${t('Sign Out','Sign Out')}</button>`}
+function info(){$('#info').innerHTML=`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><b>${t('Shift','Shift')}: 8 AM – 8 PM</b><button onclick="this.textContent='✓'" aria-label="Refresh shift status" style="background:#FFD700;border-color:#FFD700;color:#0B1F3A;padding:4px 12px">↻</button></div><div>Green Park Society (demo)</div><div>🔴 ${t('You are on shift','Aap shift par hain')}</div>`}
+$('#menu').onclick=()=>{side();$('#side').classList.add('open')};
+$('#dots').onclick=()=>{info();$('#info').hidden=!$('#info').hidden};
+$('#lang').onclick=()=>{hi=!hi;$('#info').hidden=true;screen=='live'?live():home()};
+home();
+</script></body></html>
