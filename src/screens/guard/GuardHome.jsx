@@ -1,0 +1,1922 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import LiveCamera from '../../components/LiveCamera.jsx'
+import SignOutButton from '../../components/SignOutButton.jsx'
+import VisitorPhoto from '../../components/VisitorPhoto.jsx'
+import { useAuth } from '../../context/authHelpers.js'
+import {
+  createVisit,
+  findVisitor,
+  getMyGuardShifts,
+  listVisits,
+  listVisitTargetResidents,
+  markIn,
+  markOut,
+  markVisitorOtpVerified,
+  parseVoice,
+  saveVisitor,
+  sendVisitPush,
+  subscribeToVisits,
+  uploadVisitorPhoto,
+} from '../../services/index.js'
+import { getVisitorBadge, isReturnVisit } from '../../utils/visitorStatus.js'
+import {
+  extractDigitsFromSpeech,
+  getSpeechErrorMessage,
+  getSpeechRecognitionConstructor,
+  speakText,
+  stopSpeaking,
+} from '../../utils/speech.js'
+
+const SIMULATED_OTP = '123456'
+
+function formatShiftTime(shift) {
+  if (shift.shiftStartTime && shift.shiftEndTime) {
+    return `${shift.shiftStartTime} - ${shift.shiftEndTime} IST (daily)`
+  }
+  if (shift.shiftStart && shift.shiftEnd) {
+    return `${shift.shiftStart} to ${shift.shiftEnd}`
+  }
+  return 'Not set'
+}
+
+function formatDestination(visitType, houses) {
+  if (visitType === 'general') {
+    return 'General (society / common area)'
+  }
+  if (visitType === 'houses') {
+    const valid = houses
+      .map((h) => ({
+        block: h.block.trim().toUpperCase(),
+        flat: h.flat.trim(),
+      }))
+      .filter((h) => h.block && h.flat)
+    if (valid.length > 0) {
+      return valid.map((h) => `${h.block}-${h.flat}`).join(', ')
+    }
+  }
+  return ''
+}
+
+function formatHouseStatusLabel(status) {
+  switch (status) {
+    case 'approved':
+      return 'Accepted'
+    case 'rejected':
+      return 'Declined'
+    case 'unexpected':
+      return "ALERT: Wasn't expecting this"
+    default:
+      return 'Waiting'
+  }
+}
+
+function getVisitDecisionSummary(visit) {
+  if (visit.visitType === 'general') {
+    return visit.visitorOtpVerified
+      ? { canMarkIn: true, note: 'OTP verified — ready for entry.' }
+      : { canMarkIn: false, note: 'OTP verification required before entry.' }
+  }
+
+  const houses = visit.houses || []
+  const anyApproved = houses.some((h) => h.status === 'approved')
+  const anyUnexpected = houses.some((h) => h.status === 'unexpected')
+  const allRespondedNo =
+    houses.length > 0 &&
+    houses.every((h) => h.status === 'rejected' || h.status === 'unexpected')
+
+  if (anyApproved) {
+    const acceptedFlats = houses
+      .filter((h) => h.status === 'approved')
+      .map((h) => `${h.block}-${h.flat}`)
+      .join(', ')
+    return {
+      canMarkIn: true,
+      note: anyUnexpected
+        ? `Accepted by ${acceptedFlats}. Note: another flat reported "Wasn't expecting this".`
+        : `Accepted by ${acceptedFlats} — ready for entry.`,
+    }
+  }
+
+  if (allRespondedNo) {
+    return {
+      canMarkIn: false,
+      note: anyUnexpected
+        ? 'No entry — flat(s) declined / reported "Wasn\'t expecting this".'
+        : 'All flats declined — no entry allowed.',
+    }
+  }
+
+  return {
+    canMarkIn: false,
+    note: anyUnexpected
+      ? 'Waiting for remaining flat(s). Alert: a flat reported "Wasn\'t expecting this".'
+      : 'Waiting for a resident to accept before marking IN.',
+  }
+}
+
+function buildReadbackMessage({ name, phone, occupation, destination, isGeneral }) {
+  const spacedPhone = phone.replace(/\s+/g, '').split('').join(' ')
+  const otpPrompt = isGeneral
+    ? 'This is a general visit. Phone verification by OTP is required.'
+    : 'Do you want to verify the phone number by OTP?'
+  return [
+    'Please confirm these visitor details.',
+    `Name: ${name}.`,
+    `Phone: ${spacedPhone}.`,
+    `Occupation: ${occupation}.`,
+    `Destination: ${destination}.`,
+    otpPrompt,
+  ].join(' ')
+}
+
+function formatDateTime(value) {
+  if (!value) return ''
+  try {
+    return new Date(value).toLocaleString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      day: '2-digit',
+      month: 'short',
+    })
+  } catch {
+    return value
+  }
+}
+
+function WaitingVisitCallResidents({ visitId }) {
+  const [residents, setResidents] = useState([])
+  const [loaded, setLoaded] = useState(false)
+
+  useEffect(() => {
+    if (!visitId) return undefined
+    let cancelled = false
+    listVisitTargetResidents({ visitId })
+      .then(({ residents: rows }) => {
+        if (!cancelled) {
+          setResidents(rows || [])
+          setLoaded(true)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResidents([])
+          setLoaded(true)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [visitId])
+
+  if (!loaded || residents.length === 0) return null
+
+  return (
+    <div className="flex flex-col gap-2 border-t-2 border-[#BAE6FD] pt-3 mt-1">
+      <p className="text-sm sm:text-base font-bold text-[#334E6F]">Call resident:</p>
+      <ul className="flex flex-col gap-2">
+        {residents.map((resident) => (
+          <li key={`${resident.houseId}-${resident.userId}`} className="text-base">
+            {resident.phone ? (
+              <a
+                href={`tel:${resident.phone}`}
+                className="flex min-h-12 items-center gap-2.5 rounded-xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-2.5 text-base font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] active:scale-[0.99] transition break-words"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-5 w-5 shrink-0 text-[#0284C7]"
+                >
+                  <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92Z" />
+                </svg>
+                <span>
+                  Call {resident.name} ({resident.block}-{resident.flat}: {resident.phone})
+                </span>
+              </a>
+            ) : (
+              <span className="block rounded-xl bg-[#F0F7FF] border border-[#BAE6FD] px-3.5 py-2.5 text-base font-medium text-[#334E6F]">
+                {resident.name} ({resident.block}-{resident.flat}) — phone not available
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+export default function GuardHome() {
+  const navigate = useNavigate()
+  const { user, refreshUser } = useAuth()
+  const [shifts, setShifts] = useState([])
+  const [shiftsLoading, setShiftsLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [shiftsError, setShiftsError] = useState(null)
+
+  // Live visits list
+  const [visits, setVisits] = useState([])
+  const [visitsLoading, setVisitsLoading] = useState(false)
+  const [visitsError, setVisitsError] = useState(null)
+  const [visitsNotice, setVisitsNotice] = useState(null)
+  const [actionVisitId, setActionVisitId] = useState(null)
+
+  // Saved visitor profile search & voice match suggestions
+  const [profileSearch, setProfileSearch] = useState('')
+  const [profileSearchBusy, setProfileSearchBusy] = useState(false)
+  const [profileSearchError, setProfileSearchError] = useState(null)
+  const [profileMatches, setProfileMatches] = useState([])
+  const [profileMatchContext, setProfileMatchContext] = useState(null) // 'search' | 'voice_multiple' | 'voice_new_details' | null
+
+  // Entry workflow step: 'entry' | 'confirm' | 'otp' | 'saved'
+  const [step, setStep] = useState('entry')
+
+  // Voice capture & parsing
+  const [language, setLanguage] = useState('hi-IN')
+  const [listening, setListening] = useState(false)
+  const [transcript, setTranscript] = useState('')
+  const [parsing, setParsing] = useState(false)
+  const [voiceError, setVoiceError] = useState(null)
+
+  // Editable visitor details (never pre-filled with invented values)
+  const [name, setName] = useState('')
+  const [phone, setPhone] = useState('')
+  const [occupation, setOccupation] = useState('')
+  const [visitType, setVisitType] = useState('') // '' | 'houses' | 'general'
+  const [houses, setHouses] = useState([{ block: '', flat: '' }])
+
+  // Compulsory live photo
+  const [photoBlob, setPhotoBlob] = useState(null)
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState(null)
+  const [cameraResetKey, setCameraResetKey] = useState(0)
+
+  // Confirm / OTP / Save state
+  const [speaking, setSpeaking] = useState(false)
+  const [otpInput, setOtpInput] = useState('')
+  const [otpTranscript, setOtpTranscript] = useState('')
+  const [otpListening, setOtpListening] = useState(false)
+  const [otpError, setOtpError] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [formError, setFormError] = useState(null)
+
+  // Saved references so retries after a partial error never duplicate uploads or rows
+  const [uploadedPhotoPath, setUploadedPhotoPath] = useState(null)
+  const [savedVisitor, setSavedVisitor] = useState(null)
+  const [savedVisitId, setSavedVisitId] = useState(null)
+  const [pushNotice, setPushNotice] = useState(null)
+
+  const recognitionRef = useRef(null)
+  const otpRecognitionRef = useRef(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort()
+        } catch {
+          // Ignore teardown errors.
+        }
+        recognitionRef.current = null
+      }
+      if (otpRecognitionRef.current) {
+        try {
+          otpRecognitionRef.current.abort()
+        } catch {
+          // Ignore teardown errors.
+        }
+        otpRecognitionRef.current = null
+      }
+      stopSpeaking()
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (photoPreviewUrl) {
+        URL.revokeObjectURL(photoPreviewUrl)
+      }
+    }
+  }, [photoPreviewUrl])
+
+  const loadShifts = useCallback(async () => {
+    setShiftsLoading(true)
+    setShiftsError(null)
+    try {
+      const result = await getMyGuardShifts()
+      setShifts(result.shifts)
+    } catch (err) {
+      setShiftsError(err?.message || 'Could not load your shifts.')
+    } finally {
+      setShiftsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    getMyGuardShifts()
+      .then((result) => {
+        if (!cancelled) {
+          setShifts(result.shifts)
+          setShiftsError(null)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setShiftsError(err?.message || 'Could not load your shifts.')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setShiftsLoading(false)
+        }
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const userIsOnShift = Boolean(user?.isOnShift)
+  const userSocietyId = user?.societyId || null
+
+  const loadVisits = useCallback(
+    async ({ silent = false } = {}) => {
+      if (!userIsOnShift || !userSocietyId) return
+      if (!silent) setVisitsLoading(true)
+      try {
+        const { visits: rows } = await listVisits({ societyId: userSocietyId })
+        if (mountedRef.current) {
+          setVisits(rows)
+          setVisitsError(null)
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setVisitsError(err?.message || 'Could not load visits.')
+        }
+      } finally {
+        if (mountedRef.current && !silent) {
+          setVisitsLoading(false)
+        }
+      }
+    },
+    [userIsOnShift, userSocietyId],
+  )
+
+  useEffect(() => {
+    if (!userIsOnShift || !userSocietyId) return undefined
+
+    let cancelled = false
+    listVisits({ societyId: userSocietyId })
+      .then(({ visits: rows }) => {
+        if (!cancelled) {
+          setVisits(rows)
+          setVisitsError(null)
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setVisitsError(err?.message || 'Could not load visits.')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setVisitsLoading(false)
+        }
+      })
+
+    const subscription = subscribeToVisits({
+      societyId: userSocietyId,
+      onChange: () => {
+        if (!cancelled) {
+          loadVisits({ silent: true })
+        }
+      },
+    })
+
+    return () => {
+      cancelled = true
+      subscription.unsubscribe()
+    }
+  }, [userIsOnShift, userSocietyId, loadVisits])
+
+  async function handleRefresh() {
+    setRefreshing(true)
+    setShiftsError(null)
+    try {
+      await refreshUser()
+      await loadShifts()
+      await loadVisits({ silent: true })
+    } catch (err) {
+      setShiftsError(err?.message || 'Could not refresh status.')
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  function stopVoiceListening() {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop()
+      } catch {
+        // Ignore stop errors.
+      }
+    }
+    setListening(false)
+  }
+
+  function stopOtpListening() {
+    if (otpRecognitionRef.current) {
+      try {
+        otpRecognitionRef.current.stop()
+      } catch {
+        // Ignore stop errors.
+      }
+    }
+    setOtpListening(false)
+  }
+
+  async function handleProfileSearchSubmit(event) {
+    event.preventDefault()
+    const clean = profileSearch.trim()
+    if (!clean) {
+      navigate('/guard/visitor')
+      return
+    }
+    if (!user?.societyId) return
+    setProfileSearchBusy(true)
+    setProfileSearchError(null)
+    setProfileMatches([])
+    setProfileMatchContext(null)
+    try {
+      const { visitors } = await findVisitor({ societyId: user.societyId, query: clean })
+      if (!mountedRef.current) return
+      if (visitors.length === 1) {
+        navigate(`/guard/visitor/${visitors[0].id}`)
+        return
+      }
+      if (visitors.length > 1) {
+        setProfileMatches(visitors)
+        setProfileMatchContext('search')
+      } else {
+        setProfileSearchError('No saved visitor profile matched.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setProfileSearchError(err?.message || 'Could not search saved visitor profiles.')
+    } finally {
+      if (mountedRef.current) setProfileSearchBusy(false)
+    }
+  }
+
+  async function runParseTranscript(textToParse) {
+    const clean = String(textToParse || '').trim()
+    if (!clean) {
+      setVoiceError('No speech was detected. Tap the mic and speak clearly, or enter details by hand.')
+      return
+    }
+
+    setParsing(true)
+    setVoiceError(null)
+    setFormError(null)
+    setProfileMatches([])
+    setProfileMatchContext(null)
+    setProfileSearchError(null)
+    try {
+      const result = await parseVoice({
+        transcript: clean,
+        language,
+        societyId: user?.societyId || null,
+      })
+      if (!mountedRef.current) return
+
+      setName(result.name || '')
+      setPhone(result.phone || '')
+      setOccupation(result.occupation || '')
+      if (result.visitType === 'general') {
+        setVisitType('general')
+        setHouses([{ block: '', flat: '' }])
+      } else if (result.visitType === 'houses' && result.houses.length > 0) {
+        setVisitType('houses')
+        setHouses(result.houses.map((h) => ({ block: h.block || '', flat: h.flat || '' })))
+      } else {
+        setVisitType('')
+        setHouses([{ block: '', flat: '' }])
+      }
+
+      const hasDestinationDetails =
+        Boolean(result.visitType) || (Array.isArray(result.houses) && result.houses.length > 0)
+      const lookupQuery = (result.name || result.phone || clean).trim()
+      if (user?.societyId && lookupQuery) {
+        try {
+          const { visitors: matches } = await findVisitor({
+            societyId: user.societyId,
+            query: lookupQuery,
+          })
+          if (!mountedRef.current) return
+          if (matches.length === 1 && !hasDestinationDetails) {
+            navigate(`/guard/visitor/${matches[0].id}`)
+            return
+          }
+          if (matches.length > 0) {
+            setProfileMatches(matches)
+            setProfileMatchContext(hasDestinationDetails ? 'voice_new_details' : 'voice_multiple')
+          }
+        } catch {
+          // Ignore lookup errors so manual/new visit entry still works.
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setVoiceError(
+        err?.message || 'Could not parse voice details. Please enter them by hand.',
+      )
+    } finally {
+      if (mountedRef.current) {
+        setParsing(false)
+      }
+    }
+  }
+
+  function handleStartVoice() {
+    setVoiceError(null)
+    setFormError(null)
+
+    const SpeechRecognition = getSpeechRecognitionConstructor()
+    if (!SpeechRecognition) {
+      setVoiceError(
+        'Voice recognition is not supported in this browser. Open KnockIn in Android Chrome, or enter the details by hand.',
+      )
+      return
+    }
+
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort()
+      } catch {
+        // Ignore abort errors.
+      }
+      recognitionRef.current = null
+    }
+
+    const recognition = new SpeechRecognition()
+    recognition.lang = language
+    recognition.continuous = false
+    recognition.interimResults = true
+    recognition.maxAlternatives = 1
+
+    let finalText = ''
+    let latestInterim = ''
+    let hadError = false
+
+    recognition.onstart = () => {
+      if (mountedRef.current) setListening(true)
+    }
+
+    recognition.onresult = (event) => {
+      let interim = ''
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const chunk = event.results[i][0]?.transcript || ''
+        if (event.results[i].isFinal) {
+          finalText += `${chunk} `
+        } else {
+          interim += chunk
+        }
+      }
+      latestInterim = interim.trim()
+      if (mountedRef.current) {
+        setTranscript(`${finalText}${interim}`.trim())
+      }
+    }
+
+    recognition.onerror = (event) => {
+      hadError = true
+      if (!mountedRef.current) return
+      setListening(false)
+      setVoiceError(getSpeechErrorMessage(event.error))
+    }
+
+    recognition.onend = () => {
+      recognitionRef.current = null
+      if (!mountedRef.current) return
+      setListening(false)
+
+      const captured = `${finalText} ${latestInterim}`.trim()
+      if (captured) {
+        setTranscript(captured)
+        runParseTranscript(captured)
+      } else if (!hadError) {
+        setVoiceError(
+          'No speech was detected. Please tap the mic and speak clearly, or enter the details by hand.',
+        )
+      }
+    }
+
+    recognitionRef.current = recognition
+    try {
+      recognition.start()
+    } catch (err) {
+      recognitionRef.current = null
+      setListening(false)
+      setVoiceError(err?.message || 'Could not start the microphone. Please try again.')
+    }
+  }
+
+  function handlePhotoCapture(blob) {
+    setPhotoBlob(blob)
+    setUploadedPhotoPath(null)
+    setPhotoPreviewUrl(URL.createObjectURL(blob))
+    setFormError(null)
+  }
+
+  function handleHouseChange(index, field, value) {
+    setHouses((prev) =>
+      prev.map((item, idx) => (idx === index ? { ...item, [field]: value } : item)),
+    )
+  }
+
+  function handleAddHouse() {
+    setHouses((prev) => [...prev, { block: '', flat: '' }])
+  }
+
+  function handleRemoveHouse(index) {
+    setHouses((prev) => {
+      const next = prev.filter((_, idx) => idx !== index)
+      return next.length > 0 ? next : [{ block: '', flat: '' }]
+    })
+  }
+
+  async function speakConfirmation() {
+    const destinationLabel = formatDestination(visitType, houses)
+    const message = buildReadbackMessage({
+      name: name.trim(),
+      phone: phone.trim(),
+      occupation: occupation.trim(),
+      destination: destinationLabel,
+      isGeneral: visitType === 'general',
+    })
+    setSpeaking(true)
+    await speakText(message, 'en-IN')
+    if (mountedRef.current) setSpeaking(false)
+  }
+
+  function handleProceedToConfirm(event) {
+    event.preventDefault()
+    setFormError(null)
+    setOtpError(null)
+
+    if (!name.trim()) {
+      setFormError('Enter the visitor name before continuing.')
+      return
+    }
+    if (!phone.trim()) {
+      setFormError('Enter the visitor phone number before continuing.')
+      return
+    }
+    if (!occupation.trim()) {
+      setFormError('Enter the visitor occupation before continuing.')
+      return
+    }
+    const destinationLabel = formatDestination(visitType, houses)
+    if (!destinationLabel) {
+      setFormError('Select a destination (at least one block and flat, or General).')
+      return
+    }
+    if (!photoBlob) {
+      setFormError('Capture a live photo of the visitor before continuing.')
+      return
+    }
+
+    stopVoiceListening()
+    setStep('confirm')
+    speakConfirmation()
+  }
+
+  function handleStartOtpSpeech() {
+    setOtpError(null)
+    const SpeechRecognition = getSpeechRecognitionConstructor()
+    if (!SpeechRecognition) {
+      setOtpError(
+        'Voice recognition is not supported in this browser. Type the 6-digit OTP instead.',
+      )
+      return
+    }
+
+    if (otpRecognitionRef.current) {
+      try {
+        otpRecognitionRef.current.abort()
+      } catch {
+        // Ignore abort errors.
+      }
+      otpRecognitionRef.current = null
+    }
+
+    const recognition = new SpeechRecognition()
+    recognition.lang = language
+    recognition.continuous = false
+    recognition.interimResults = false
+    recognition.maxAlternatives = 1
+
+    let gotResult = false
+    let hadError = false
+
+    recognition.onstart = () => {
+      if (mountedRef.current) setOtpListening(true)
+    }
+
+    recognition.onresult = (event) => {
+      gotResult = true
+      const raw = event.results?.[0]?.[0]?.transcript || ''
+      const digits = extractDigitsFromSpeech(raw)
+      if (!mountedRef.current) return
+      setOtpTranscript(raw)
+      if (digits) {
+        setOtpInput(digits.slice(0, 6))
+      } else {
+        setOtpError('Could not hear digits clearly. Speak the 6 digits or type them.')
+      }
+    }
+
+    recognition.onerror = (event) => {
+      hadError = true
+      if (!mountedRef.current) return
+      setOtpListening(false)
+      setOtpError(getSpeechErrorMessage(event.error))
+    }
+
+    recognition.onend = () => {
+      otpRecognitionRef.current = null
+      if (!mountedRef.current) return
+      setOtpListening(false)
+      if (!gotResult && !hadError) {
+        setOtpError('No speech was detected. Speak the 6-digit OTP or type it.')
+      }
+    }
+
+    otpRecognitionRef.current = recognition
+    try {
+      recognition.start()
+    } catch (err) {
+      otpRecognitionRef.current = null
+      setOtpListening(false)
+      setOtpError(err?.message || 'Could not start the microphone. Please type the OTP.')
+    }
+  }
+
+  async function persistVisitorAndVisit({ verifyOtp }) {
+    const isGeneral = visitType === 'general'
+    if (isGeneral && !verifyOtp) {
+      setOtpError('OTP verification is compulsory for general visits.')
+      return
+    }
+
+    setSaving(true)
+    setFormError(null)
+    setOtpError(null)
+    stopSpeaking()
+    stopOtpListening()
+
+    try {
+      const societyId = user?.societyId
+      if (!societyId) {
+        throw new Error('Could not find your active society. Refresh shift status and try again.')
+      }
+
+      let photoPath = uploadedPhotoPath
+      if (!photoPath) {
+        const uploaded = await uploadVisitorPhoto({ societyId, file: photoBlob })
+        photoPath = uploaded.path
+        setUploadedPhotoPath(photoPath)
+      }
+
+      let visitor = savedVisitor
+      if (!visitor) {
+        const saved = await saveVisitor({
+          societyId,
+          name: name.trim(),
+          phone: phone.trim(),
+          occupation: occupation.trim(),
+          purpose: occupation.trim(),
+          photoUrl: photoPath,
+        })
+        visitor = saved.visitor
+        setSavedVisitor(visitor)
+      }
+
+      if (verifyOtp && !visitor.otpVerified) {
+        const verified = await markVisitorOtpVerified({ visitorId: visitor.id })
+        visitor = {
+          ...visitor,
+          otpVerified: verified.otpVerified,
+          otpVerifiedAt: verified.otpVerifiedAt,
+        }
+        setSavedVisitor(visitor)
+      }
+
+      const { visit } = await createVisit({
+        societyId,
+        visitorId: visitor.id,
+        visitorName: visitor.name,
+        visitorPhone: visitor.phone,
+        purpose: occupation.trim(),
+        visitType: isGeneral ? 'general' : 'houses',
+        houses: isGeneral ? [] : houses,
+        rawTranscript: transcript.trim() || null,
+        visitorPhotoPath: photoPath,
+      })
+
+      setSavedVisitId(visit.id)
+      setVisits((prev) => [visit, ...prev.filter((item) => item.id !== visit.id)])
+      setPushNotice(null)
+      setStep('saved')
+
+      if (!isGeneral) {
+        sendVisitPush({ visitId: visit.id })
+          .then((pushRes) => {
+            if (!mountedRef.current) return
+            if (pushRes?.sent > 0) {
+              setPushNotice(
+                pushRes.failed > 0
+                  ? `Push alert sent to ${pushRes.sent} device(s), failed on ${pushRes.failed}.`
+                  : `Push alert sent to ${pushRes.sent} device(s).`,
+              )
+            } else if (pushRes?.failed > 0) {
+              setPushNotice(`Push alert failed for ${pushRes.failed} device(s). Check server logs.`)
+            } else if (pushRes?.skipped === 'no_subscriptions') {
+              setPushNotice('No resident devices have notifications enabled yet.')
+            } else if (pushRes?.skipped === 'no_residents') {
+              setPushNotice('No approved residents are linked to the selected flat(s).')
+            } else if (pushRes?.skipped === 'no_pending_houses') {
+              setPushNotice('No pending flat requests needed a push alert.')
+            } else if (pushRes?.removed > 0) {
+              setPushNotice(
+                'Saved resident device subscriptions expired and were removed. Ask the resident to re-enable notifications.',
+              )
+            }
+          })
+          .catch((pushErr) => {
+            if (!mountedRef.current) return
+            setPushNotice(
+              `Visit saved, but push alert could not be sent: ${pushErr?.message || 'Unknown error.'}`,
+            )
+          })
+      }
+    } catch (err) {
+      const message = err?.message || 'Could not save visitor or create visit. Please try again.'
+      if (verifyOtp) {
+        setOtpError(message)
+      } else {
+        setFormError(message)
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false)
+      }
+    }
+  }
+
+  function handleVerifyOtpSubmit(event) {
+    event.preventDefault()
+    const cleanOtp = otpInput.replace(/\D/g, '')
+    if (cleanOtp !== SIMULATED_OTP) {
+      setOtpError(
+        `Incorrect OTP. Simulated OTP for testing is ${SIMULATED_OTP}. Try again${
+          visitType === 'general' ? '.' : ' or save as unverified.'
+        }`,
+      )
+      return
+    }
+    persistVisitorAndVisit({ verifyOtp: true })
+  }
+
+  async function handleMarkIn(visit) {
+    const visitId = visit?.id
+    if (!visitId) return
+    setActionVisitId(visitId)
+    setVisitsError(null)
+    setVisitsNotice(null)
+    try {
+      await markIn({ visitId })
+      await loadVisits({ silent: true })
+      if (isReturnVisit(visit)) {
+        try {
+          const pushRes = await sendVisitPush({ visitId, event: 'return_in' })
+          if (!mountedRef.current) return
+          if (pushRes?.sent > 0) {
+            setVisitsNotice(
+              pushRes.failed > 0
+                ? `Marked IN. Push alert sent to ${pushRes.sent} device(s), failed on ${pushRes.failed}.`
+                : `Marked IN. Push alert sent to ${pushRes.sent} device(s).`,
+            )
+          } else if (pushRes?.failed > 0) {
+            setVisitsNotice(`Marked IN, but push alert failed on ${pushRes.failed} device(s).`)
+          } else if (pushRes?.skipped === 'no_subscriptions') {
+            setVisitsNotice('Marked IN. No resident devices have notifications enabled yet.')
+          }
+        } catch (pushErr) {
+          if (mountedRef.current) {
+            setVisitsNotice(
+              `Marked IN, but push alert could not be sent: ${pushErr?.message || 'Unknown error.'}`,
+            )
+          }
+        }
+      }
+    } catch (err) {
+      setVisitsError(err?.message || 'Could not mark visitor IN.')
+    } finally {
+      if (mountedRef.current) setActionVisitId(null)
+    }
+  }
+
+  async function handleMarkOut(visit) {
+    const visitId = visit?.id
+    if (!visitId) return
+    setActionVisitId(visitId)
+    setVisitsError(null)
+    setVisitsNotice(null)
+    try {
+      await markOut({ visitId })
+      await loadVisits({ silent: true })
+      if (isReturnVisit(visit)) {
+        try {
+          const pushRes = await sendVisitPush({ visitId, event: 'return_out' })
+          if (!mountedRef.current) return
+          if (pushRes?.sent > 0) {
+            setVisitsNotice(
+              pushRes.failed > 0
+                ? `Marked OUT. Push alert sent to ${pushRes.sent} device(s), failed on ${pushRes.failed}.`
+                : `Marked OUT. Push alert sent to ${pushRes.sent} device(s).`,
+            )
+          } else if (pushRes?.failed > 0) {
+            setVisitsNotice(`Marked OUT, but push alert failed on ${pushRes.failed} device(s).`)
+          } else if (pushRes?.skipped === 'no_subscriptions') {
+            setVisitsNotice('Marked OUT. No resident devices have notifications enabled yet.')
+          }
+        } catch (pushErr) {
+          if (mountedRef.current) {
+            setVisitsNotice(
+              `Marked OUT, but push alert could not be sent: ${pushErr?.message || 'Unknown error.'}`,
+            )
+          }
+        }
+      }
+    } catch (err) {
+      setVisitsError(err?.message || 'Could not mark visitor OUT.')
+    } finally {
+      if (mountedRef.current) setActionVisitId(null)
+    }
+  }
+
+  function handleResetEntry() {
+    stopSpeaking()
+    stopVoiceListening()
+    stopOtpListening()
+    setStep('entry')
+    setTranscript('')
+    setVoiceError(null)
+    setName('')
+    setPhone('')
+    setOccupation('')
+    setVisitType('')
+    setHouses([{ block: '', flat: '' }])
+    setPhotoBlob(null)
+    setPhotoPreviewUrl(null)
+    setCameraResetKey((k) => k + 1)
+    setOtpInput('')
+    setOtpTranscript('')
+    setOtpError(null)
+    setFormError(null)
+    setUploadedPhotoPath(null)
+    setSavedVisitor(null)
+    setSavedVisitId(null)
+    setPushNotice(null)
+    setProfileMatches([])
+    setProfileMatchContext(null)
+  }
+
+  const isGeneralVisit = visitType === 'general'
+  const destinationLabel = formatDestination(visitType, houses)
+  const latestCreatedVisit = savedVisitId
+    ? visits.find((v) => v.id === savedVisitId) || null
+    : null
+
+  function renderVisitControls(visit) {
+    const decision = getVisitDecisionSummary(visit)
+    const busy = actionVisitId === visit.id
+
+    return (
+      <div className="flex flex-col gap-3 pt-2 border-t border-[#BAE6FD]">
+        <p className="text-base sm:text-lg text-[#0B1F3A] flex flex-wrap items-center gap-x-2 gap-y-1">
+          <strong className="font-bold">Gate status:</strong>{' '}
+          <span className="inline-flex items-center rounded-full bg-[#E0F2FE] border border-[#7DD3FC] px-3 py-0.5 text-sm sm:text-base font-extrabold uppercase tracking-wide text-[#0B1F3A]">
+            {visit.gateStatus}
+          </span>
+          {visit.inAt ? (
+            <span className="text-sm sm:text-base font-medium text-[#334E6F]">
+              {` (IN: ${formatDateTime(visit.inAt)})`}
+            </span>
+          ) : (
+            ''
+          )}
+          {visit.outAt ? (
+            <span className="text-sm sm:text-base font-medium text-[#334E6F]">
+              {` (OUT: ${formatDateTime(visit.outAt)})`}
+            </span>
+          ) : (
+            ''
+          )}
+        </p>
+
+        {visit.visitType === 'houses' ? (
+          <ul className="flex flex-col gap-2">
+            {(visit.houses || []).map((house) => (
+              <li
+                key={house.houseId}
+                className="rounded-xl bg-[#F0F7FF] border border-[#BAE6FD] px-3.5 py-2.5 text-base sm:text-lg text-[#0B1F3A]"
+              >
+                <span className="font-semibold">
+                  {house.block}-{house.flat}:{' '}
+                </span>
+                <strong
+                  className={
+                    house.status === 'unexpected'
+                      ? 'font-extrabold underline decoration-2 text-[#0B1F3A]'
+                      : house.status === 'approved'
+                        ? 'font-extrabold text-[#0284C7]'
+                        : 'font-bold text-[#0B1F3A]'
+                  }
+                >
+                  {formatHouseStatusLabel(house.status)}
+                </strong>
+                {house.note ? ` — ${house.note}` : ''}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="rounded-xl bg-[#F0F7FF] border border-[#BAE6FD] px-3.5 py-2.5 text-base sm:text-lg text-[#0B1F3A]">
+            <strong>Type:</strong> General visit (OTP:{' '}
+            {visit.visitorOtpVerified ? 'Verified' : 'Not verified'})
+          </p>
+        )}
+
+        {visit.gateStatus === 'waiting' && (
+          <>
+            <p className="rounded-xl bg-[#E0F2FE] border border-[#7DD3FC] px-3.5 py-2.5 text-base font-semibold text-[#0B1F3A]">
+              {decision.note}
+            </p>
+            <button
+              type="button"
+              onClick={() => handleMarkIn(visit)}
+              disabled={busy || !decision.canMarkIn}
+              className="min-h-14 w-full rounded-2xl bg-[#0B1F3A] px-5 py-3.5 text-lg sm:text-xl font-bold text-white shadow-md shadow-[#0B1F3A]/20 hover:bg-[#132F55] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#7DD3FC] transition disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
+            >
+              {busy ? 'Updating...' : 'Mark IN'}
+            </button>
+            {visit.visitType === 'houses' && <WaitingVisitCallResidents visitId={visit.id} />}
+          </>
+        )}
+
+        {visit.gateStatus === 'in' && (
+          <button
+            type="button"
+            onClick={() => handleMarkOut(visit)}
+            disabled={busy}
+            className="min-h-14 w-full rounded-2xl bg-[#E0F2FE] border-2 border-[#0B1F3A] px-5 py-3.5 text-lg sm:text-xl font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#7DD3FC] transition disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+          >
+            {busy ? 'Updating...' : 'Mark OUT'}
+          </button>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <main className="min-h-dvh w-full bg-[#F0F7FF] flex flex-col">
+      <header className="relative overflow-hidden bg-[#0B1F3A] px-5 pt-8 pb-16 rounded-b-[2.5rem] shadow-xl shadow-[#0B1F3A]/15">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-16 -right-14 h-52 w-52 rounded-full bg-[#38BDF8]/20 blur-2xl"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-20 -left-14 h-48 w-48 rounded-full bg-[#7DD3FC]/15 blur-2xl"
+        />
+
+        <div className="relative mx-auto w-full max-w-2xl flex flex-col gap-4">
+          <div className="flex flex-wrap items-center gap-3.5">
+            <div className="inline-flex shrink-0 items-center justify-center rounded-2xl bg-white px-3.5 py-2 shadow-md ring-2 ring-[#7DD3FC]/50">
+              <img
+                src="/knockin-logo.png"
+                alt="Knockin"
+                className="h-10 sm:h-12 w-auto max-w-[160px] object-contain"
+              />
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#BAE6FD] leading-tight">
+              Guard Home
+            </h1>
+          </div>
+
+          {user?.isOnShift ? (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <p className="inline-flex items-center gap-2 rounded-full bg-[#E0F2FE] px-4 py-1.5 text-base sm:text-lg font-extrabold text-[#0B1F3A]">
+                <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[#0284C7]" />
+                You are on shift.
+              </p>
+              {user?.societyName && (
+                <p className="rounded-full bg-white/15 border border-[#7DD3FC]/40 px-4 py-1.5 text-base sm:text-lg font-semibold text-white">
+                  Society: {user.societyName}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="inline-flex self-start items-center gap-2 rounded-full bg-white/15 border border-[#BAE6FD]/40 px-4 py-2 text-lg font-bold text-white">
+              <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[#BAE6FD]" />
+              You are off shift
+            </p>
+          )}
+        </div>
+      </header>
+
+      <div className="relative -mt-8 mx-auto w-full max-w-2xl px-4 sm:px-6 pb-10 flex flex-col gap-5">
+        {user?.isOnShift && (
+          <>
+            {profileMatches.length > 0 && (
+              <section className="rounded-[1.75rem] bg-white border-2 border-[#0284C7] p-5 sm:p-6 shadow-lg shadow-[#0B1F3A]/10 flex flex-col gap-4">
+                <h3 className="text-xl sm:text-2xl font-extrabold text-[#0B1F3A]">
+                  {profileMatchContext === 'voice_new_details'
+                    ? 'Saved profile found'
+                    : 'Matching saved profiles — pick one'}
+                </h3>
+                {profileMatchContext === 'voice_new_details' && (
+                  <p className="text-base sm:text-lg font-medium text-[#334E6F]">
+                    Open a saved profile below, or continue with the new visit form.
+                  </p>
+                )}
+                <ul className="flex flex-col gap-3">
+                  {profileMatches.map((match) => {
+                    const badge = getVisitorBadge(match)
+                    return (
+                      <li
+                        key={match.id}
+                        className="rounded-2xl bg-[#F0F7FF] border-2 border-[#BAE6FD] p-4 flex gap-3.5 items-start"
+                      >
+                        <VisitorPhoto
+                          path={match.photoUrl}
+                          alt={match.name}
+                          className="w-20 h-20 object-cover rounded-2xl border-2 border-[#7DD3FC] bg-white shrink-0"
+                        />
+                        <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                          <p className="text-lg font-bold text-[#0B1F3A] break-words">
+                            <strong>{match.name}</strong>
+                            {match.occupation ? ` — ${match.occupation}` : ''}
+                          </p>
+                          <p className="text-base font-medium text-[#334E6F]">
+                            Phone: {match.phone || 'Not provided'}
+                          </p>
+                          <div className="flex gap-2 items-center flex-wrap">
+                            {badge && <span className={badge.className}>{badge.label}</span>}
+                            <span className="inline-flex items-center rounded-full bg-white border border-[#7DD3FC] px-3 py-0.5 text-sm font-bold text-[#0B1F3A]">
+                              {match.activeVisit ? 'Inside' : 'Outside'}
+                            </span>
+                          </div>
+                          <Link
+                            to={`/guard/visitor/${match.id}`}
+                            className="mt-1 inline-flex min-h-12 items-center justify-center rounded-xl bg-[#0B1F3A] px-4 py-2 text-base font-bold text-white hover:bg-[#132F55] transition"
+                          >
+                            Open profile
+                          </Link>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileMatches([])
+                    setProfileMatchContext(null)
+                  }}
+                  className="min-h-14 w-full rounded-2xl bg-white border-2 border-[#0B1F3A]/25 px-5 py-3 text-lg font-bold text-[#0B1F3A] hover:border-[#0B1F3A] hover:bg-[#F0F7FF] transition"
+                >
+                  Dismiss matches
+                </button>
+              </section>
+            )}
+
+            {step === 'entry' && (
+              <section className="rounded-[2rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-xl shadow-[#0B1F3A]/10 flex flex-col gap-6">
+                <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0B1F3A]">
+                  New Visitor Entry
+                </h2>
+
+                <div className="rounded-3xl bg-[#E0F2FE] border-2 border-[#7DD3FC] p-5 sm:p-6 flex flex-col gap-5">
+                  <label className="flex flex-col gap-2">
+                    <span className="text-base sm:text-lg font-bold text-[#0B1F3A]">
+                      Speech language
+                    </span>
+                    <select
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value)}
+                      disabled={listening || parsing}
+                      className="min-h-14 w-full rounded-2xl border-2 border-[#7DD3FC] bg-white px-4 py-3 text-lg font-bold text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      <option value="hi-IN">Hindi / Hinglish (hi-IN)</option>
+                      <option value="en-IN">English (en-IN)</option>
+                    </select>
+                  </label>
+
+                  <div className="flex flex-col items-center gap-4 py-2">
+                    <div className="relative flex items-center justify-center">
+                      {listening && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-full bg-[#38BDF8]/40 animate-ping"
+                        />
+                      )}
+                      {listening ? (
+                        <button
+                          type="button"
+                          onClick={stopVoiceListening}
+                          className="relative flex h-44 w-44 sm:h-52 sm:w-52 flex-col items-center justify-center gap-3 rounded-full bg-[#0284C7] text-white shadow-2xl shadow-[#0B1F3A]/35 ring-8 ring-[#7DD3FC] hover:bg-[#0369A1] active:scale-95 focus-visible:outline-none focus-visible:ring-8 focus-visible:ring-[#0B1F3A] transition px-4 text-center"
+                        >
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            className="h-16 w-16 sm:h-20 sm:w-20"
+                          >
+                            <rect x="6" y="6" width="12" height="12" rx="2.5" />
+                          </svg>
+                          <span className="text-xl sm:text-2xl font-extrabold leading-tight">
+                            Stop listening
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleStartVoice}
+                          disabled={parsing}
+                          className="relative flex h-44 w-44 sm:h-52 sm:w-52 flex-col items-center justify-center gap-3 rounded-full bg-[#0B1F3A] text-white shadow-2xl shadow-[#0B1F3A]/35 ring-8 ring-white hover:bg-[#132F55] active:scale-95 focus-visible:outline-none focus-visible:ring-8 focus-visible:ring-[#38BDF8] transition disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100 px-4 text-center"
+                        >
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            className="h-16 w-16 sm:h-20 sm:w-20 text-[#7DD3FC]"
+                          >
+                            <rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor" />
+                            <path d="M5 10v2a7 7 0 0 0 14 0v-2" />
+                            <line x1="12" y1="19" x2="12" y2="22" />
+                            <line x1="8" y1="22" x2="16" y2="22" />
+                          </svg>
+                          <span className="text-xl sm:text-2xl font-extrabold leading-tight">
+                            {parsing ? 'Parsing...' : 'Tap mic & speak'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {listening && (
+                      <p className="w-full rounded-2xl bg-white border-2 border-[#0284C7] px-4 py-3 text-center text-base sm:text-lg font-bold text-[#0B1F3A]">
+                        Listening... Speak name, phone, occupation, and flat(s) or general.
+                      </p>
+                    )}
+
+                    {transcript && !listening && (
+                      <button
+                        type="button"
+                        onClick={() => runParseTranscript(transcript)}
+                        disabled={parsing}
+                        className="min-h-14 w-full rounded-2xl bg-white border-2 border-[#0B1F3A] px-5 py-3 text-lg font-bold text-[#0B1F3A] hover:bg-[#F0F7FF] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#7DD3FC] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        Parse transcript
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="flex flex-col gap-2">
+                    <span className="text-base sm:text-lg font-bold text-[#0B1F3A]">
+                      Transcript
+                    </span>
+                    <textarea
+                      rows={2}
+                      value={transcript}
+                      onChange={(e) => setTranscript(e.target.value)}
+                      disabled={listening || parsing}
+                      className="w-full rounded-2xl border-2 border-[#7DD3FC] bg-white px-4 py-3 text-lg font-medium text-[#0B1F3A] focus:border-[#0B1F3A] focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+
+                  {voiceError && (
+                    <p
+                      role="alert"
+                      className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A] shadow-sm"
+                    >
+                      {voiceError}
+                    </p>
+                  )}
+                </div>
+
+                <form onSubmit={handleProceedToConfirm} className="flex flex-col gap-5">
+                  <label className="flex flex-col gap-2">
+                    <span className="text-lg font-bold text-[#0B1F3A]">
+                      Visitor name (Roman script)
+                    </span>
+                    <input
+                      type="text"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      disabled={parsing || saving}
+                      required
+                      className="min-h-14 w-full rounded-2xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-4 py-3 text-xl font-semibold text-[#0B1F3A] focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-2">
+                    <span className="text-lg font-bold text-[#0B1F3A]">
+                      Phone number
+                    </span>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      disabled={parsing || saving}
+                      required
+                      className="min-h-14 w-full rounded-2xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-4 py-3 text-xl font-semibold tabular-nums tracking-wide text-[#0B1F3A] focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-2">
+                    <span className="text-lg font-bold text-[#0B1F3A]">
+                      Occupation / purpose (Roman script)
+                    </span>
+                    <input
+                      type="text"
+                      value={occupation}
+                      onChange={(e) => setOccupation(e.target.value)}
+                      disabled={parsing || saving}
+                      required
+                      className="min-h-14 w-full rounded-2xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-4 py-3 text-xl font-semibold text-[#0B1F3A] focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+
+                  <fieldset className="rounded-2xl border-2 border-[#BAE6FD] bg-[#F0F7FF]/60 p-4 flex flex-col gap-3">
+                    <legend className="px-2 text-lg font-bold text-[#0B1F3A]">
+                      Destination
+                    </legend>
+                    <label
+                      className={
+                        visitType === 'houses'
+                          ? 'flex items-center gap-3 min-h-14 rounded-2xl border-2 border-[#0B1F3A] bg-[#E0F2FE] px-4 py-3 text-lg font-bold text-[#0B1F3A] cursor-pointer transition'
+                          : 'flex items-center gap-3 min-h-14 rounded-2xl border-2 border-[#BAE6FD] bg-white px-4 py-3 text-lg font-semibold text-[#0B1F3A] cursor-pointer hover:border-[#7DD3FC] transition'
+                      }
+                    >
+                      <input
+                        type="radio"
+                        name="visitType"
+                        value="houses"
+                        checked={visitType === 'houses'}
+                        onChange={() => setVisitType('houses')}
+                        className="h-5 w-5 shrink-0 accent-[#0B1F3A]"
+                      />
+                      <span>Specific flat(s)</span>
+                    </label>
+                    <label
+                      className={
+                        visitType === 'general'
+                          ? 'flex items-center gap-3 min-h-14 rounded-2xl border-2 border-[#0B1F3A] bg-[#E0F2FE] px-4 py-3 text-lg font-bold text-[#0B1F3A] cursor-pointer transition'
+                          : 'flex items-center gap-3 min-h-14 rounded-2xl border-2 border-[#BAE6FD] bg-white px-4 py-3 text-lg font-semibold text-[#0B1F3A] cursor-pointer hover:border-[#7DD3FC] transition'
+                      }
+                    >
+                      <input
+                        type="radio"
+                        name="visitType"
+                        value="general"
+                        checked={visitType === 'general'}
+                        onChange={() => setVisitType('general')}
+                        className="h-5 w-5 shrink-0 accent-[#0B1F3A]"
+                      />
+                      <span>General (society / common area — OTP compulsory)</span>
+                    </label>
+
+                    {visitType === 'houses' && (
+                      <div className="flex flex-col gap-3 pt-1">
+                        {houses.map((house, idx) => (
+                          <div
+                            key={idx}
+                            className="flex flex-col sm:flex-row gap-2.5 rounded-2xl bg-white border border-[#BAE6FD] p-3"
+                          >
+                            <div className="grid grid-cols-2 gap-2.5 flex-1">
+                              <input
+                                type="text"
+                                aria-label={`Block ${idx + 1}`}
+                                placeholder="Block (e.g. A)"
+                                value={house.block}
+                                onChange={(e) => handleHouseChange(idx, 'block', e.target.value)}
+                                className="min-h-14 w-full min-w-0 rounded-xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-3 py-2.5 text-lg font-bold text-[#0B1F3A] placeholder:text-base placeholder:font-medium placeholder:text-[#334E6F]/60 focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD]"
+                              />
+                              <input
+                                type="text"
+                                aria-label={`Flat ${idx + 1}`}
+                                placeholder="Flat (e.g. 302)"
+                                value={house.flat}
+                                onChange={(e) => handleHouseChange(idx, 'flat', e.target.value)}
+                                className="min-h-14 w-full min-w-0 rounded-xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-3 py-2.5 text-lg font-bold text-[#0B1F3A] placeholder:text-base placeholder:font-medium placeholder:text-[#334E6F]/60 focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD]"
+                              />
+                            </div>
+                            {houses.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveHouse(idx)}
+                                className="min-h-14 rounded-xl bg-white border-2 border-[#0B1F3A]/25 px-4 py-2.5 text-base sm:text-lg font-bold text-[#0B1F3A] hover:border-[#0B1F3A] hover:bg-[#F0F7FF] transition"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={handleAddHouse}
+                          className="min-h-14 w-full rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-5 py-3 text-lg font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] active:scale-[0.99] transition"
+                        >
+                          Add another flat
+                        </button>
+                      </div>
+                    )}
+                  </fieldset>
+
+                  <div className="[&_section]:rounded-2xl [&_section]:border-2 [&_section]:border-[#7DD3FC] [&_section]:bg-[#F0F7FF] [&_section]:p-4 [&_section]:flex [&_section]:flex-col [&_section]:gap-3 [&_span]:text-lg [&_span]:font-bold [&_span]:text-[#0B1F3A] [&_video]:w-full [&_video]:max-w-sm [&_video]:rounded-2xl [&_video]:border-2 [&_video]:border-[#0B1F3A] [&_video]:mx-auto [&_img]:w-44 [&_img]:h-44 [&_img]:object-cover [&_img]:rounded-2xl [&_img]:border-2 [&_img]:border-[#0B1F3A] [&_img]:mx-auto [&_button]:min-h-14 [&_button]:w-full [&_button]:rounded-2xl [&_button]:bg-[#E0F2FE] [&_button]:border-2 [&_button]:border-[#0B1F3A] [&_button]:px-5 [&_button]:py-3 [&_button]:text-lg [&_button]:font-bold [&_button]:text-[#0B1F3A] [&_button:hover]:bg-[#BAE6FD] [&_button:disabled]:opacity-50 [&_button:disabled]:cursor-not-allowed [&_div.flex.gap-2]:flex-col sm:[&_div.flex.gap-2]:flex-row [&_p[role=alert]]:rounded-2xl [&_p[role=alert]]:bg-white [&_p[role=alert]]:border-2 [&_p[role=alert]]:border-[#0B1F3A] [&_p[role=alert]]:border-l-8 [&_p[role=alert]]:px-4 [&_p[role=alert]]:py-3 [&_p[role=alert]]:text-base [&_p[role=alert]]:font-bold [&_p[role=alert]]:text-[#0B1F3A]">
+                    <LiveCamera
+                      key={cameraResetKey}
+                      label="Visitor live photo (required)"
+                      facingMode="environment"
+                      alt="Captured visitor preview"
+                      disabled={saving}
+                      onCapture={handlePhotoCapture}
+                      previewUrl={photoPreviewUrl}
+                    />
+                  </div>
+
+                  {formError && (
+                    <p
+                      role="alert"
+                      className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A] shadow-sm"
+                    >
+                      {formError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={parsing || saving}
+                    className="min-h-16 w-full rounded-2xl bg-[#0B1F3A] px-6 py-4 text-xl sm:text-2xl font-bold text-white shadow-lg shadow-[#0B1F3A]/25 hover:bg-[#132F55] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#7DD3FC] transition disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+                  >
+                    Review &amp; read aloud
+                  </button>
+                </form>
+              </section>
+            )}
+
+            {step === 'confirm' && (
+              <section className="rounded-[2rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-xl shadow-[#0B1F3A]/10 flex flex-col gap-5">
+                <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0B1F3A]">
+                  Confirm Visitor Details
+                </h2>
+
+                {photoPreviewUrl && (
+                  <img
+                    src={photoPreviewUrl}
+                    alt="Captured visitor preview"
+                    className="w-44 h-44 object-cover rounded-3xl border-4 border-[#BAE6FD] shadow-md mx-auto"
+                  />
+                )}
+
+                <div className="rounded-2xl bg-[#F0F7FF] border-2 border-[#BAE6FD] p-4 flex flex-col gap-2.5 text-lg sm:text-xl text-[#0B1F3A]">
+                  <p>
+                    <strong>Name:</strong> {name.trim()}
+                  </p>
+                  <p>
+                    <strong>Phone:</strong> {phone.trim()}
+                  </p>
+                  <p>
+                    <strong>Occupation:</strong> {occupation.trim()}
+                  </p>
+                  <p>
+                    <strong>Destination:</strong> {destinationLabel}
+                  </p>
+                </div>
+
+                {isGeneralVisit ? (
+                  <p className="rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A]">
+                    General visit: no resident request is sent. OTP verification is compulsory.
+                  </p>
+                ) : (
+                  <p className="rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-3.5 text-lg font-bold text-[#0B1F3A]">
+                    Do you want to verify this phone number by OTP?
+                  </p>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <button
+                    type="button"
+                    onClick={speakConfirmation}
+                    disabled={saving}
+                    className="min-h-14 flex-1 rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-5 py-3 text-lg font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {speaking ? 'Speaking...' : 'Read aloud again'}
+                  </button>
+                  {speaking && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopSpeaking()
+                        setSpeaking(false)
+                      }}
+                      className="min-h-14 flex-1 rounded-2xl bg-white border-2 border-[#0B1F3A] px-5 py-3 text-lg font-bold text-[#0B1F3A] hover:bg-[#F0F7FF] transition"
+                    >
+                      Stop speaking
+                    </button>
+                  )}
+                </div>
+
+                {formError && (
+                  <p
+                    role="alert"
+                    className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A] shadow-sm"
+                  >
+                    {formError}
+                  </p>
+                )}
+
+                <div className="flex flex-col gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopSpeaking()
+                      setSpeaking(false)
+                      setOtpError(null)
+                      setStep('otp')
+                    }}
+                    disabled={saving}
+                    className="min-h-16 w-full rounded-2xl bg-[#0B1F3A] px-6 py-4 text-xl font-bold text-white shadow-lg shadow-[#0B1F3A]/25 hover:bg-[#132F55] active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isGeneralVisit ? 'Verify OTP (required)' : 'Yes, verify OTP'}
+                  </button>
+                  {!isGeneralVisit && (
+                    <button
+                      type="button"
+                      onClick={() => persistVisitorAndVisit({ verifyOtp: false })}
+                      disabled={saving}
+                      className="min-h-14 w-full rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-6 py-3.5 text-lg font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {saving ? 'Saving & sending request...' : 'No, send request as unverified'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopSpeaking()
+                      setSpeaking(false)
+                      setSavedVisitor(null)
+                      setStep('entry')
+                    }}
+                    disabled={saving}
+                    className="min-h-14 w-full rounded-2xl bg-white border-2 border-[#0B1F3A]/25 px-6 py-3.5 text-lg font-bold text-[#0B1F3A] hover:border-[#0B1F3A] hover:bg-[#F0F7FF] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Back to edit
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {step === 'otp' && (
+              <section className="rounded-[2rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-xl shadow-[#0B1F3A]/10 flex flex-col gap-5">
+                <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0B1F3A]">
+                  Verify Phone OTP
+                </h2>
+
+                <div className="rounded-2xl bg-[#F0F7FF] border-2 border-[#BAE6FD] p-4 flex flex-col gap-1.5 text-lg text-[#0B1F3A]">
+                  <p>
+                    Phone: <strong className="tabular-nums">{phone.trim()}</strong>
+                  </p>
+                  <p className="font-semibold text-[#334E6F]">Simulated OTP: {SIMULATED_OTP}</p>
+                  {isGeneralVisit && (
+                    <p className="mt-1 font-bold text-[#0B1F3A]">
+                      OTP is compulsory for general visits.
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-3xl bg-[#E0F2FE] border-2 border-[#7DD3FC] p-5 flex flex-col items-center gap-3">
+                  <div className="relative flex items-center justify-center">
+                    {otpListening && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-full bg-[#38BDF8]/40 animate-ping"
+                      />
+                    )}
+                    {otpListening ? (
+                      <button
+                        type="button"
+                        onClick={stopOtpListening}
+                        className="relative flex h-40 w-40 flex-col items-center justify-center gap-2 rounded-full bg-[#0284C7] text-white shadow-xl ring-8 ring-[#7DD3FC] hover:bg-[#0369A1] active:scale-95 transition px-3 text-center"
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 24 24"
+                          fill="currentColor"
+                          className="h-14 w-14"
+                        >
+                          <rect x="6" y="6" width="12" height="12" rx="2.5" />
+                        </svg>
+                        <span className="text-xl font-extrabold leading-tight">Stop listening</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleStartOtpSpeech}
+                        disabled={saving}
+                        className="relative flex h-40 w-40 flex-col items-center justify-center gap-2 rounded-full bg-[#0B1F3A] text-white shadow-xl ring-8 ring-white hover:bg-[#132F55] active:scale-95 transition disabled:opacity-60 disabled:cursor-not-allowed px-3 text-center"
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="h-14 w-14 text-[#7DD3FC]"
+                        >
+                          <rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor" />
+                          <path d="M5 10v2a7 7 0 0 0 14 0v-2" />
+                          <line x1="12" y1="19" x2="12" y2="22" />
+                          <line x1="8" y1="22" x2="16" y2="22" />
+                        </svg>
+                        <span className="text-xl font-extrabold leading-tight">Speak OTP</span>
+                      </button>
+                    )}
+                  </div>
+                  {otpTranscript && (
+                    <p className="w-full rounded-xl bg-white border border-[#7DD3FC] px-3.5 py-2 text-center text-base font-semibold text-[#0B1F3A]">
+                      Heard: {otpTranscript}
+                    </p>
+                  )}
+                </div>
+
+                <form onSubmit={handleVerifyOtpSubmit} className="flex flex-col gap-4">
+                  <label className="flex flex-col gap-2">
+                    <span className="text-lg font-bold text-[#0B1F3A]">Enter 6-digit OTP</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={otpInput}
+                      onChange={(e) => setOtpInput(e.target.value)}
+                      disabled={saving}
+                      required
+                      className="h-16 w-full rounded-2xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-4 text-center text-3xl font-extrabold tracking-[0.28em] sm:tracking-[0.4em] tabular-nums text-[#0B1F3A] focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                    />
+                  </label>
+
+                  {otpError && (
+                    <p
+                      role="alert"
+                      className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A] shadow-sm"
+                    >
+                      {otpError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="min-h-16 w-full rounded-2xl bg-[#0B1F3A] px-6 py-4 text-xl font-bold text-white shadow-lg shadow-[#0B1F3A]/25 hover:bg-[#132F55] active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {saving ? 'Verifying & saving...' : 'Verify OTP & create visit'}
+                  </button>
+                </form>
+
+                {!isGeneralVisit && (
+                  <button
+                    type="button"
+                    onClick={() => persistVisitorAndVisit({ verifyOtp: false })}
+                    disabled={saving}
+                    className="min-h-14 w-full rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-6 py-3.5 text-lg font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Save as unverified instead
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopOtpListening()
+                    setStep('confirm')
+                  }}
+                  disabled={saving}
+                  className="min-h-14 w-full rounded-2xl bg-white border-2 border-[#0B1F3A]/25 px-6 py-3.5 text-lg font-bold text-[#0B1F3A] hover:border-[#0B1F3A] hover:bg-[#F0F7FF] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Back
+                </button>
+              </section>
+            )}
+
+            {step === 'saved' && latestCreatedVisit && (
+              <section className="rounded-[2rem] bg-white border-2 border-[#0284C7] p-5 sm:p-6 shadow-xl shadow-[#0B1F3A]/10 flex flex-col gap-4">
+                <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0B1F3A]">
+                  {latestCreatedVisit.visitType === 'general' ? 'General Visit Ready' : 'Visit Request Sent'}
+                </h2>
+                {photoPreviewUrl && (
+                  <img
+                    src={photoPreviewUrl}
+                    alt="Saved visitor preview"
+                    className="w-40 h-40 object-cover rounded-3xl border-4 border-[#BAE6FD] shadow-md mx-auto"
+                  />
+                )}
+                <div className="rounded-2xl bg-[#F0F7FF] border border-[#BAE6FD] p-4 flex flex-col gap-1.5 text-lg text-[#0B1F3A]">
+                  <p>
+                    <strong>Name:</strong> {latestCreatedVisit.visitorName}
+                  </p>
+                  <p>
+                    <strong>Phone:</strong> {latestCreatedVisit.visitorPhone}
+                  </p>
+                  <p>
+                    <strong>Occupation:</strong> {latestCreatedVisit.purpose}
+                  </p>
+                </div>
+                {renderVisitControls(latestCreatedVisit)}
+                {pushNotice && (
+                  <p className="rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-3 text-base sm:text-lg font-semibold text-[#0B1F3A]">
+                    {pushNotice}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={handleResetEntry}
+                  className="min-h-16 w-full rounded-2xl bg-[#0B1F3A] px-6 py-4 text-xl font-bold text-white shadow-lg shadow-[#0B1F3A]/25 hover:bg-[#132F55] active:scale-[0.99] transition"
+                >
+                  New visitor entry
+                </button>
+              </section>
+            )}
+
+            <section className="rounded-[1.75rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-lg shadow-[#0B1F3A]/8 flex flex-col gap-3.5">
+              <h2 className="text-2xl font-extrabold tracking-tight text-[#0B1F3A]">
+                Saved Visitors
+              </h2>
+              <form onSubmit={handleProfileSearchSubmit} className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="search"
+                  placeholder="Search name or phone (e.g. Maid Sunita)"
+                  value={profileSearch}
+                  onChange={(e) => setProfileSearch(e.target.value)}
+                  disabled={profileSearchBusy}
+                  className="min-h-14 flex-1 min-w-0 rounded-2xl border-2 border-[#7DD3FC] bg-[#F0F7FF] px-4 py-3 text-lg font-semibold text-[#0B1F3A] placeholder:text-[#334E6F]/60 placeholder:font-medium focus:border-[#0B1F3A] focus:bg-white focus:outline-none focus:ring-4 focus:ring-[#BAE6FD] disabled:opacity-60 disabled:cursor-not-allowed"
+                />
+                <button
+                  type="submit"
+                  disabled={profileSearchBusy}
+                  className="min-h-14 rounded-2xl bg-[#0B1F3A] px-6 py-3 text-lg font-bold text-white shadow-md hover:bg-[#132F55] active:scale-[0.99] transition disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {profileSearchBusy ? 'Searching...' : 'Search'}
+                </button>
+              </form>
+              <Link
+                to="/guard/visitor"
+                className="inline-flex min-h-12 items-center justify-center rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-2.5 text-lg font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] transition"
+              >
+                Browse all saved profiles
+              </Link>
+              {profileSearchError && (
+                <p
+                  role="alert"
+                  className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3 text-base sm:text-lg font-bold text-[#0B1F3A]"
+                >
+                  {profileSearchError}
+                </p>
+              )}
+            </section>
+
+            <section className="rounded-[1.75rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-lg shadow-[#0B1F3A]/8 flex flex-col gap-4">
+              <h2 className="text-2xl font-extrabold tracking-tight text-[#0B1F3A]">
+                Live Gate Visits
+              </h2>
+              {visitsNotice && (
+                <p className="rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-4 py-3 text-base sm:text-lg font-semibold text-[#0B1F3A]">
+                  {visitsNotice}
+                </p>
+              )}
+              {visitsError && (
+                <p
+                  role="alert"
+                  className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3 text-base sm:text-lg font-bold text-[#0B1F3A]"
+                >
+                  {visitsError}
+                </p>
+              )}
+              {visitsLoading ? (
+                <p className="rounded-2xl bg-[#F0F7FF] border border-[#BAE6FD] px-4 py-4 text-lg font-medium text-[#334E6F]">
+                  Loading visits...
+                </p>
+              ) : visits.length === 0 ? (
+                <p className="rounded-2xl bg-[#F0F7FF] border border-[#BAE6FD] px-4 py-4 text-lg font-medium text-[#334E6F]">
+                  No visits recorded yet.
+                </p>
+              ) : (
+                <ul className="flex flex-col gap-3.5">
+                  {visits.map((visit) => (
+                    <li
+                      key={visit.id}
+                      className="rounded-2xl bg-white border-2 border-[#BAE6FD] p-4 sm:p-5 flex flex-col gap-2.5 shadow-sm"
+                    >
+                      <p className="text-xl font-extrabold text-[#0B1F3A] break-words">
+                        <strong>{visit.visitorName}</strong> — {visit.purpose}
+                      </p>
+                      <p className="text-base font-medium text-[#334E6F]">
+                        Phone: {visit.visitorPhone} | {formatDateTime(visit.createdAt)}
+                      </p>
+                      {renderVisitControls(visit)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <nav className="flex flex-col gap-2">
+              <Link
+                to="/guard/visitor"
+                className="flex min-h-14 w-full items-center justify-center rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-6 py-3.5 text-lg sm:text-xl font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] transition"
+              >
+                Saved Visitor Profiles
+              </Link>
+            </nav>
+          </>
+        )}
+
+        <section className="rounded-[1.75rem] bg-white border border-[#BAE6FD] p-5 sm:p-6 shadow-lg shadow-[#0B1F3A]/8 flex flex-col gap-3.5">
+          <h2 className="text-2xl font-extrabold tracking-tight text-[#0B1F3A]">
+            Your shifts
+          </h2>
+          {shiftsLoading ? (
+            <p className="text-lg font-medium text-[#334E6F]">Loading your shifts...</p>
+          ) : shifts.length === 0 ? (
+            <p className="text-lg font-medium text-[#334E6F]">No shifts assigned yet.</p>
+          ) : (
+            <ul className="flex flex-col gap-3">
+              {shifts.map((shift) => (
+                <li
+                  key={shift.id}
+                  className="rounded-2xl bg-[#F0F7FF] border-2 border-[#BAE6FD] p-4 flex flex-col gap-1"
+                >
+                  <p className="text-xl font-extrabold text-[#0B1F3A]">
+                    <strong>{shift.gateName}</strong>
+                  </p>
+                  <p className="text-base sm:text-lg font-medium text-[#334E6F]">
+                    {formatShiftTime(shift)}
+                  </p>
+                  <p className="text-base font-bold text-[#0B1F3A]">
+                    Active: {shift.isActive ? 'Yes' : 'No'}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        {shiftsError && (
+          <p
+            role="alert"
+            className="rounded-2xl bg-white border-2 border-[#0B1F3A] border-l-8 px-4 py-3.5 text-base sm:text-lg font-bold text-[#0B1F3A] shadow-sm"
+          >
+            {shiftsError}
+          </p>
+        )}
+
+        <div className="flex flex-col gap-3">
+          <button
+            type="button"
+            onClick={handleRefresh}
+            disabled={refreshing}
+            className="min-h-14 w-full rounded-2xl bg-[#E0F2FE] border-2 border-[#7DD3FC] px-6 py-3.5 text-lg sm:text-xl font-bold text-[#0B1F3A] hover:bg-[#BAE6FD] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#7DD3FC] transition disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {refreshing ? 'Refreshing...' : 'Refresh shift status'}
+          </button>
+          <div className="[&_div]:flex [&_div]:flex-col [&_div]:gap-2 [&_button]:min-h-14 [&_button]:w-full [&_button]:rounded-2xl [&_button]:bg-white [&_button]:border-2 [&_button]:border-[#0B1F3A]/25 [&_button]:px-6 [&_button]:py-3.5 [&_button]:text-lg [&_button]:font-bold [&_button]:text-[#0B1F3A] [&_button:hover]:border-[#0B1F3A] [&_button:hover]:bg-[#F0F7FF] [&_button:disabled]:opacity-50 [&_button:disabled]:cursor-not-allowed [&_p]:rounded-2xl [&_p]:bg-white [&_p]:border-2 [&_p]:border-[#0B1F3A] [&_p]:border-l-8 [&_p]:px-4 [&_p]:py-3 [&_p]:text-base [&_p]:font-bold [&_p]:text-[#0B1F3A]">
+            <SignOutButton />
+          </div>
+        </div>
+      </div>
+    </main>
+  )
+}
