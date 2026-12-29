@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+/*
+ * Mobile-only mode: lock all Tailwind responsive breakpoints so desktop
+ * viewports never activate sm+/md+/lg+ layout overrides inside the phone shell.
+ */
+@theme {
+  --breakpoint-sm: 9999rem;
+  --breakpoint-md: 9999rem;
+  --breakpoint-lg: 9999rem;
+  --breakpoint-xl: 9999rem;
+  --breakpoint-2xl: 9999rem;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #061121;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+}
+
+.mobile-backdrop {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 20% 15%, rgba(56, 189, 248, 0.14), transparent 40%),
+    radial-gradient(circle at 80% 85%, rgba(125, 211, 252, 0.1), transparent 42%),
+    #061121;
+}
+
+.mobile-shell {
+  position: relative;
+  width: 100%;
+  max-width: 430px;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: #f0f7ff;
+  /* Strict containing block so fixed/absolute descendants never leak outside */
+  transform: translateZ(0);
+  contain: layout paint style;
+  isolation: isolate;
+}
+
+@media (min-width: 431px) {
+  .mobile-shell {
+    border-inline: 1px solid rgba(125, 211, 252, 0.22);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+  }
+}
+
+.mobile-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(11, 31, 58, 0.25) transparent;
+}
+
+.mobile-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.mobile-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mobile-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(11, 31, 58, 0.25);
+  border-radius: 9999px;
+}
